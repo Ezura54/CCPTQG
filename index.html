@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>临床药师理论试题智能生成器 v4.1 (修复版)</title>
+    <title>临床药师理论试题智能生成器 v4.2</title>
     <!-- Tailwind CSS -->
     <script src="https://cdn.tailwindcss.com"></script>
     <!-- PDF.js -->
@@ -61,12 +61,15 @@
                 <div class="bg-indigo-600 text-white p-2 rounded-lg shadow-sm"><i class="fa-solid fa-bolt"></i></div>
                 <div>
                     <h1 class="text-lg font-bold text-gray-900 leading-tight">临床药师试题生成器</h1>
-                    <p class="text-xs text-gray-500">v4.1 修复版 | 修复了变量引用错误</p>
+                    <p class="text-xs text-gray-500">v4.2 | 关键修复:提示词去重·API安全·取消生成</p>
                 </div>
             </div>
             <div class="flex space-x-3">
+                <button id="cancelBtn" onclick="cancelGeneration()" class="hidden px-3 py-2 bg-red-600 text-white rounded-md hover:bg-red-700 text-sm flex items-center gap-2">
+                    <i class="fa-solid fa-stop"></i> 取消生成
+                </button>
                 <button onclick="printExam()" class="px-3 py-2 bg-gray-600 text-white rounded-md hover:bg-gray-700 text-sm flex items-center gap-2"><i class="fa-solid fa-print"></i> 打印</button>
-                <button onclick="exportToWord()" class="px-3 py-2 bg-green-600 text-white rounded-md hover:bg-green-700 text-sm flex items-center gap-2"><i class="fa-solid fa-file-word"></i> 导出</button>
+                <button onclick="exportToWord()" class="px-3 py-2 bg-green-600 text-white rounded-md hover:bg-green-700 text-sm flex items-center gap-2"><i class="fa-solid fa-file-export"></i> 导出MD</button>
             </div>
         </div>
     </header>
@@ -92,7 +95,12 @@
                         <input type="text" id="customBaseUrl" value="https://api.siliconflow.cn/v1" placeholder="Base URL" class="w-full text-xs border-gray-300 rounded p-1 border">
                         <input type="text" id="customModelId" value="deepseek-ai/DeepSeek-V3" placeholder="Model ID" class="w-full text-xs border-gray-300 rounded p-1 border">
                     </div>
-                    <input type="password" id="apiKey" placeholder="输入 API Key" class="w-full text-sm border-gray-300 rounded-md p-2 border">
+                    <div class="relative">
+                        <input type="password" id="apiKey" placeholder="输入 API Key" class="w-full text-sm border-gray-300 rounded-md p-2 pr-10 border">
+                        <button onclick="toggleApiKeyVisibility()" class="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600" title="显示/隐藏 Key">
+                            <i id="keyEye" class="fa-solid fa-eye"></i>
+                        </button>
+                    </div>
                 </div>
 
                 <div>
@@ -123,7 +131,7 @@
 
                     <div id="fileList" class="mt-3 space-y-2 text-sm"></div>
                     
-                    <!-- Stats Display (New) -->
+                    <!-- Stats Display -->
                     <div class="flex justify-between items-center mt-2 px-1">
                         <span class="text-xs text-gray-500" id="fileCountDisplay">未选择文件</span>
                         <span class="text-xs font-bold text-indigo-600 bg-indigo-50 px-2 py-1 rounded" id="charCountDisplay">0 字符</span>
@@ -179,9 +187,9 @@
     </main>
 
     <script>
-        // --- Init & Data ---
-        // Use an array to store text chunks instead of one giant string to reduce memory thrashing during appends
-        let extractedChunks = []; 
+        // ========== State ==========
+        let extractedChunks = [];
+        let abortController = null;  // ★ P0-FIX: 用于取消生成
         
         const knowledgePoints = [
             "（11）医学基础（解剖、生理）", "（12）临床检验意义", "（13）临床表现", "（14）疾病诊断",
@@ -201,6 +209,20 @@
         }
         initKP();
         function toggleAllKP() { document.querySelectorAll('.kp-checkbox').forEach(c => c.checked = !c.checked); }
+        
+        // ★ P0-FIX: API Key 可见性切换
+        function toggleApiKeyVisibility() {
+            const input = document.getElementById('apiKey');
+            const icon = document.getElementById('keyEye');
+            if (input.type === 'password') {
+                input.type = 'text';
+                icon.className = 'fa-solid fa-eye-slash';
+            } else {
+                input.type = 'password';
+                icon.className = 'fa-solid fa-eye';
+            }
+        }
+        
         function toggleModelSelect() {
             const v = document.getElementById('apiProvider').value;
             document.getElementById('geminiModelSelect').classList.toggle('hidden', v !== 'gemini');
@@ -210,14 +232,13 @@
             document.getElementById('mineruConfig').classList.toggle('hidden', document.getElementById('parsingEngine').value !== 'mineru_api');
         }
 
-        // --- Optimized File Parsing ---
+        // ========== Optimized File Parsing ==========
         const fileInput = document.getElementById('fileInput');
         const fileList = document.getElementById('fileList');
         const uploadStatus = document.getElementById('uploadStatus');
         const progressContainer = document.getElementById('progressContainer');
         const progressBar = document.getElementById('progressBar');
         
-        // Helper to update UI
         function setProgress(percent, msg) {
             progressContainer.classList.remove('hidden');
             progressBar.style.width = `${percent}%`;
@@ -228,7 +249,7 @@
             const files = Array.from(e.target.files);
             if(!files.length) return;
             
-            extractedChunks = []; // Reset
+            extractedChunks = [];
             fileList.innerHTML = "";
             document.getElementById('fileCountDisplay').textContent = "正在处理...";
             document.getElementById('charCountDisplay').textContent = "0 字符";
@@ -247,7 +268,6 @@
                 div.innerHTML = `<span class="truncate w-3/4"><i class="fa-solid ${icon} mr-2"></i>${file.name}</span><i class="fa-solid fa-spinner fa-spin text-gray-400 status-icon"></i>`;
                 fileList.appendChild(div);
 
-                // Use setTimeout to allow UI to render before heavy processing
                 await new Promise(r => setTimeout(r, 10));
 
                 try {
@@ -277,8 +297,6 @@
             document.getElementById('pdfSettings').classList.toggle('hidden', !hasPDF);
             
             const totalLength = extractedChunks.reduce((acc, curr) => acc + curr.length, 0);
-            
-            // Update Stats UI
             document.getElementById('fileCountDisplay').textContent = `已加载 ${files.length} 个文件`;
             document.getElementById('charCountDisplay').textContent = `${totalLength.toLocaleString()} 字符`;
 
@@ -288,7 +306,6 @@
             document.getElementById('generateBtn').disabled = false;
         });
 
-        // 1. Plain Text
         function parseTextFile(file) {
             return new Promise((resolve, reject) => {
                 const reader = new FileReader();
@@ -298,7 +315,6 @@
             });
         }
 
-        // 2. Mineru JSON
         async function parseMineruJson(file) {
             const text = await parseTextFile(file);
             try {
@@ -306,7 +322,6 @@
                 let result = "";
                 if (json.pdf_info && (json.block_info || json.para_blocks)) {
                     const blocks = json.block_info || json.para_blocks;
-                    // Optimization: Use map+join instead of +=
                     result = blocks.map(block => {
                         if (block.lines) return block.lines.map(l => l.spans?.map(s => s.content).join('')).join('\n');
                         if (block.text) return block.text + "\n";
@@ -319,13 +334,10 @@
             } catch (e) { return "JSON 解析失败: " + e.message; }
         }
 
-        // 3. Optimized PDF Parsing (Parallel)
         async function parsePdfLocal(file) {
             const buf = await file.arrayBuffer();
             const pdf = await pdfjsLib.getDocument(buf).promise;
             
-            // Optimization: Fetch all pages in parallel using Promise.all
-            // This is significantly faster than await-ing each page in a loop
             const pagePromises = [];
             for (let i = 1; i <= pdf.numPages; i++) {
                 pagePromises.push(
@@ -341,7 +353,6 @@
             return pageTexts.join('\n\n');
         }
 
-        // 4. Remote PDF
         async function parsePdfMineruApi(file) {
             const url = document.getElementById('mineruUrl').value;
             if(!url) throw new Error("需配置 Mineru API URL");
@@ -352,75 +363,67 @@
             return data.markdown || data.result || JSON.stringify(data);
         }
 
-        // --- Generator Logic (Algorithm Optimization) ---
+        // ========== Context Optimization ==========
         function optimizeContext(chunksArray, kps, max) {
-            // Join first to get full text, then split by paragraphs
-            // Note: In a real worker, we wouldn't join, but for simplicity we join then split efficiently
             const fullText = chunksArray.join('\n');
             if(fullText.length <= max) return fullText;
 
             const splitChunks = fullText.split(/\n\s*\n/);
             
-            // Optimization: Create a RegExp once instead of looping string.includes()
-            // Remove special regex chars from KPs first
             const cleanKPs = kps.map(k => k.replace(/^[（(]\d+[）)]/, '').trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-            const kpRegex = new RegExp(cleanKPs.join('|'), 'i'); // Case insensitive
+            const kpRegex = new RegExp(cleanKPs.join('|'), 'i');
 
-            // Score chunks
             const scored = splitChunks.map((c, i) => {
                 let s = 0;
-                // Fast regex check
                 if (kpRegex.test(c)) s += 10; 
-                if (c.includes('|') && c.includes('---')) s += 15; // Prefer tables
-                // Length penalty for tiny fragments
+                if (c.includes('|') && c.includes('---')) s += 15;
                 if (c.length < 20) s -= 5;
                 return { t: c, s: s, i: i };
             });
 
-            // Sort by score descending
             scored.sort((a, b) => b.s - a.s);
 
-            // Select top chunks until limit
             let resIndices = [];
             let currentLen = 0;
             
-            // Always include metadata (first chunk)
             if(scored.length > 0) {
-                // Find index 0
                 const head = scored.find(x => x.i === 0);
                 if(head) { resIndices.push(0); currentLen += head.t.length; }
             }
 
             for(let item of scored) {
-                if(item.i === 0) continue; // Already added
+                if(item.i === 0) continue;
                 if(currentLen + item.t.length > max) break;
                 resIndices.push(item.i);
                 currentLen += item.t.length;
             }
 
-            // Sort indices to maintain document flow
             resIndices.sort((a, b) => a - b);
-            
             return resIndices.map(i => splitChunks[i]).join('\n\n');
         }
 
+        // ========== Generation ==========
         async function generateExam() {
             const key = document.getElementById('apiKey').value;
             if(!key) return alert("请输入 API Key");
             if(!extractedChunks.length) return alert("请先导入文件");
 
+            // ★ P0-FIX: 创建 AbortController
+            if (abortController) abortController.abort(); // 取消上一次请求
+            abortController = new AbortController();
+
             const btn = document.getElementById('generateBtn');
+            const cancelBtn = document.getElementById('cancelBtn');
             btn.disabled = true;
             btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> 正在构建 Prompt...`;
+            cancelBtn.classList.remove('hidden'); // ★ 显示取消按钮
             
-            // Allow UI to update
             await new Promise(r => setTimeout(r, 50));
 
             document.getElementById('placeholder').classList.add('hidden');
             const outputDiv = document.getElementById('markdownOutput');
-            outputDiv.innerHTML = `<div class="p-10 text-center text-gray-500 animate-pulse">正在向 AI 发送数据...<br>这可能需要 30秒 - 2分钟，请耐心等待。</div>`;
+            outputDiv.innerHTML = `<div class="p-10 text-center text-gray-500 animate-pulse">正在向 AI 发送数据...<br>这可能需要 30秒 - 2分钟，可随时点击「取消生成」中断。</div>`;
 
-            // Config - FIXED VARIABLE NAME HERE
             const config = {
                 A: document.getElementById('countA').value,
                 B: document.getElementById('countB').value,
@@ -428,18 +431,15 @@
                 Case: document.getElementById('countCase').value,
                 Title: document.getElementById('examTitle').value
             };
-            // KP - FIXED VARIABLE NAME HERE
             const selectedKPs = Array.from(document.querySelectorAll('.kp-checkbox:checked')).map(c=>c.value);
             
-            // Limit strategy
             const provider = document.getElementById('apiProvider').value;
-            const limit = provider === 'gemini' ? 2000000 : 60000; // Adjusted for safety
-            
-            // Run optimize logic (using selectedKPs variable)
+            const limit = provider === 'gemini' ? 2000000 : 60000;
             const context = optimizeContext(extractedChunks, selectedKPs, limit);
 
             btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> AI 思考中...`;
 
+            // ★ P0-FIX: 合并重复的排版指令，清除编号冲突
  const sys = `你是一个专业的临床药师考试命题专家。
             
             **【核心任务】**：
@@ -452,133 +452,138 @@
             **【内容来源铁律】**：
             1. **严格溯源**：所有的考点、病例数据、药物选择依据、治疗原则，**必须严格来源于用户提供的【知识库内容】**。
             2. **综合出题**：如果用户上传了多份文件，请尝试在试卷中综合涵盖这些文件中的重点内容。
-            3. **禁止幻觉**：不要编造知识库中不存在的“事实”。
+            3. **禁止幻觉**：不要编造知识库中不存在的"事实"。
 
             **【内容深度要求】**：
             1. **药学监护核心**：重点考核药物选择、用法用量(含溶媒/滴速)、剂型适宜性、方案优化、循证医学、ADR处理、患者教育。
-            2. **复杂病例**：严重的药物相互作用、特殊人群（肝肾功能不全、老年、儿童、妊娠）、高危药品（抗凝、化疗、精麻）、特殊剂型（缓控释、吸入剂）的临床应用。
+            2. **复杂病例**：药物相互作用、特殊人群（肝肾功能不全、老年、儿童、妊娠）、高危药品（抗凝、化疗、精麻）、特殊剂型（缓控释、吸入剂）。
         
             **【格式强制规范】**：
-            1. **考点标注**：每道题（含案例小题）末尾必须标注考点，必须完全匹配上述列表中的文本。格式：...题干...（  ）*【（15）选定五种疾病疾病治疗】*
-            2. **题目序号与格式**：
-               - **必须**给每一个题目加上序号。例如：**1.**、**2.**。
-               - 案例分析题的小题也要编号，例如：**1.**、**2.**。        
-           3. **题型结构**：
-               - A型题 (单选, 5选项, 叙述式案例, 否定词**加粗**)。
-               - B型题 (配伍, 5选项在前, 引导句放在备选答案与题干之间的用以说明两者的关系,题干在后)。
-               - X型题 (多选, 5选项,叙述式案例, 否定词**加粗**)。
-               - 案例题 (每案例>=5小题, 每题4选项)。
+            1. **考点标注**：每道题（含案例小题）末尾必须标注考点，必须完全匹配指定列表中的文本。格式：...题干...（  ）*【（15）疾病治疗原则】*
+            2. **题目序号**：
+               - **必须**给每一道题目加上序号。例如：**1.**、**2.**。
+               - 案例分析题的小题也需编号，例如：**1.**、**2.**。        
            3. **题型设计规范**：
-               - **A型题 (最佳选择题)**：
-                 - **题干要求**：必须采用**临床案例摘要**，以**叙述式**书写（禁止简单的知识点问答）。
-                 - **表述要求**：尽可能采用**肯定性陈述句**。
-                 - **否定词处理**：如果必须采用否定性陈述（如“不包括”、“不宜”），其否定词必须用 **Markdown加粗**（如 **不**）以提醒应试者。
-                 - **选项要求**：每题5个选项，单选。
-               - **X型题**：
-                 - **题干要求**：必须采用**临床案例摘要**，以**叙述式**书写（禁止简单的知识点问答）。
-                 - **表述要求**：尽可能采用**肯定性陈述句**。
-                 - **否定词处理**：如果必须采用否定性陈述（如“不包括”、“不宜”），其否定词必须用 **Markdown加粗**（如 **不**）以提醒应试者。
-                 - **选项要求**：每题5个选项，多选。
-               - **B型题**：先列**5个选项**(A~E)，然后列出2-3个题干。
-                 - **题干要求**：必须采用**临床案例摘要**，以**叙述式**书写（禁止简单的知识点问答）。
-                 - **表述要求**：尽可能采用**肯定性陈述句**。
-                 - **否定词处理**：如果必须采用否定性陈述（如“不包括”、“不宜”），其否定词必须用 **Markdown加粗**（如 **不**）以提醒应试者。
-                 - **选项要求**：每题5个选项，单选。
-               - **案例分析题**：
-                 - **题干要求**：必须采用**临床案例摘要**，以**叙述式**书写（禁止简单的知识点问答）。
-                 - **表述要求**：尽可能采用**肯定性陈述句**。
-                 - **否定词处理**：如果必须采用否定性陈述（如“不包括”、“不宜”），其否定词必须用 **Markdown加粗**（如 **不**）以提醒应试者。
-                 - **选项要求**：每个案例设计**不少于5个问题**。每个问题设计**4个选项**，可单选或多选。
-            4. **排版**：
+               - **A型题（最佳选择题）**：临床案例摘要、叙述式、肯定性陈述优先、否定词**加粗**、5选项单选。
+               - **X型题（多选题）**：临床案例摘要、叙述式、肯定性陈述优先、否定词**加粗**、5选项多选。
+               - **B型题（配伍题）**：先列5个选项(A~E)和一个引导句，再列2-3个题干。叙述式案例、否定词**加粗**。
+               - **案例分析题**：完整病例描述、每案例≥5个问题、每题4选项（可单选或多选）、否定词**加粗**。
+            4. **排版格式**：
                - # ${config.Title}
                - **姓名：______ 科室：______ 分数：______**
-               - ## 一、A型题（...共${config.A}题）
-               - ## 二、B型题（...共${config.B}组）
-               - ## 三、X型题（...共${config.X}题）
-               - ## 四、案例分析题（...共${config.Case}个案例）
-               - (每题后面) # 参考答案
-            4. **排版**：
-           - # ${config.Title}  
-           - **姓名：______ 科室：______ 分数：______**
-           - ---
-           - ## 一、A型题（...共${config.A}题）
-           - [按顺序生成题目]
-               - > **参考答案**：[答案]
-               - > **解析**：[关键知识点解析]
-           - ## 二、B型题（...共${config.B}组）
-           - [按顺序生成题目]
-              - > **参考答案**：[答案]
-          - ## 三、X型题（...共${config.X}题）
-         - [按顺序生成题目]
-              - > **参考答案**：[答案]
-          - ## 四、案例分析题（...共${config.Case}个案例）
-          - [案例描述]
-          - [问题]
-              - > **参考答案**：[答案]
+               - ---
+               - ## 一、A型题（每题5个选项，单选。共${config.A}题）
+               - ## 二、B型题（先列5个选项A~E，再列题干。共${config.B}组）
+               - ## 三、X型题（每题5个选项，多选。共${config.X}题）
+               - ## 四、案例分析题（每案例≥5问，每题4选项。共${config.Case}个案例）
+               - ---
+               - # 参考答案
+               - [每题列出答案及关键解析，与题目一一对应]
             **生成数量**：A型${config.A}题, B型${config.B}组, X型${config.X}题, 案例${config.Case}个。
             `;
-
 
             try {
                 let md = "";
                 if(provider === 'gemini') {
-                    md = await callGemini(key, document.getElementById('geminiModelId').value, sys, context);
+                    md = await callGemini(key, document.getElementById('geminiModelId').value, sys, context, abortController.signal);
                 } else {
                     const url = provider==='openai' ? 'https://api.openai.com/v1' : document.getElementById('customBaseUrl').value;
                     const model = provider==='openai' ? 'gpt-4-turbo' : document.getElementById('customModelId').value;
-                    md = await callOpenAI(key, url, model, sys, context);
+                    md = await callOpenAI(key, url, model, sys, context, abortController.signal);
                 }
                 
                 marked.setOptions({ gfm: true, breaks: true });
                 const html = marked.parse(md);
                 outputDiv.innerHTML = html;
                 
-                // Style fix
                 document.querySelectorAll('em').forEach(e => { if(e.innerText.includes('【')) e.className='knowledge-point'; });
 
             } catch(e) {
                 console.error(e);
-                outputDiv.innerHTML = `<div class="p-4 text-red-500 bg-red-50 rounded border border-red-200">
-                    <h3 class="font-bold">生成出错</h3>
-                    <p>${e.message}</p>
-                    <p class="text-sm mt-2 text-gray-500">
-                        <ul class="list-disc pl-5">
-                            <li>检查 API Key 是否正确</li>
-                            <li>检查网络连接（是否能访问 API 域名）</li>
-                            <li>如果使用 DeepSeek/SiliconFlow，确保模型 ID 正确</li>
-                            <li>尝试减少题目数量</li>
-                        </ul>
-                    </p>
-                </div>`;
+                // ★ P0-FIX: 区分用户取消和其他错误
+                if (e.name === 'AbortError') {
+                    outputDiv.innerHTML = `<div class="p-10 text-center text-gray-400">
+                        <i class="fa-solid fa-circle-stop text-4xl mb-3"></i>
+                        <p>已取消本次生成</p>
+                        <p class="text-sm mt-2">可以修改设置后重新生成</p>
+                    </div>`;
+                } else {
+                    outputDiv.innerHTML = `<div class="p-4 text-red-500 bg-red-50 rounded border border-red-200">
+                        <h3 class="font-bold">生成出错</h3>
+                        <p>${e.message}</p>
+                        <p class="text-sm mt-2 text-gray-500">
+                            <ul class="list-disc pl-5">
+                                <li>检查 API Key 是否正确</li>
+                                <li>检查网络连接（是否能访问 API 域名）</li>
+                                <li>如果使用 DeepSeek/SiliconFlow，确保模型 ID 正确</li>
+                                <li>尝试减少题目数量</li>
+                            </ul>
+                        </p>
+                    </div>`;
+                }
             }
             btn.disabled = false;
             btn.innerHTML = `<i class="fa-solid fa-wand-magic-sparkles"></i> 开始生成试卷`;
+            cancelBtn.classList.add('hidden'); // ★ 隐藏取消按钮
         }
 
-        // --- API Calls ---
-        async function callGemini(key, model, sys, user) {
-            const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`, {
-                method:'POST', headers:{'Content-Type':'application/json'},
-                body:JSON.stringify({ contents:[{ role:"user", parts:[{text: sys+"\n\n相关资料:\n"+user}] }] })
-            });
+        // ★ P0-FIX: 取消生成
+        function cancelGeneration() {
+            if (abortController) {
+                abortController.abort();
+                abortController = null;
+            }
+        }
+
+        // ========== API Calls ==========
+        // ★ P0-FIX: Gemini API Key 改用 Header 传递（避免 URL 日志泄露）
+        async function callGemini(key, model, sys, user, signal) {
+            const res = await fetch(
+                `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+                {
+                    method:'POST',
+                    headers:{
+                        'Content-Type':'application/json',
+                        'x-goog-api-key': key
+                    },
+                    body: JSON.stringify({
+                        contents: [{ role: "user", parts: [{ text: sys + "\n\n相关资料:\n" + user }] }]
+                    }),
+                    signal  // ★ 支持 AbortController 取消
+                }
+            );
             const d = await res.json();
-            if(!res.ok) throw new Error(d.error?.message||"Gemini API Error");
+            if(!res.ok) throw new Error(d.error?.message || "Gemini API Error");
             return d.candidates?.[0]?.content?.parts?.[0]?.text || "未生成内容";
         }
-        async function callOpenAI(key, url, model, sys, user) {
+
+        async function callOpenAI(key, url, model, sys, user, signal) {
             const res = await fetch(`${url.replace(/\/$/,'')}/chat/completions`, {
-                method:'POST', headers:{'Content-Type':'application/json', 'Authorization':`Bearer ${key}`},
-                body:JSON.stringify({ model:model, messages:[{role:"system",content:sys},{role:"user",content:user}] })
+                method:'POST',
+                headers:{
+                    'Content-Type':'application/json',
+                    'Authorization':`Bearer ${key}`
+                },
+                body: JSON.stringify({
+                    model: model,
+                    messages: [{role:"system",content:sys},{role:"user",content:user}]
+                }),
+                signal  // ★ 支持 AbortController 取消
             });
             const d = await res.json();
-            if(!res.ok) throw new Error(d.error?.message||"API Error");
+            if(!res.ok) throw new Error(d.error?.message || "API Error");
             return d.choices[0].message.content;
         }
         
         function printExam() { window.print(); }
         function exportToWord() {
-            const blob = new Blob([document.getElementById('markdownOutput').innerText], {type:'text/plain'});
-            const a = document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='exam.md'; a.click();
+            const content = document.getElementById('markdownOutput').innerText;
+            if (!content) return alert("没有可导出的内容");
+            const blob = new Blob([content], {type:'text/plain;charset=utf-8'});
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = 'exam.md';
+            a.click();
         }
     </script>
 </body>
